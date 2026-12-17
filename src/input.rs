@@ -21,7 +21,7 @@ use smithay::{
             RegistrationToken,
             timer::{TimeoutAction, Timer},
         },
-        wayland_server::protocol::wl_surface::WlSurface,
+        wayland_server::{Resource, protocol::wl_surface::WlSurface},
     },
     utils::{Logical, Point, SERIAL_COUNTER},
     wayland::shell::wlr_layer::{Anchor, KeyboardInteractivity},
@@ -187,6 +187,7 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         let time = Event::time(&evt);
         let mut suppressed_keys = self.suppressed_keys.clone();
         let keyboard = self.seat.get_keyboard().unwrap();
+        let mut forwarded = false;
 
         let action = keyboard
             .input(
@@ -229,9 +230,13 @@ impl<BackendData: Backend + 'static> State<BackendData> {
                             suppressed_keys.push(keysym);
                         }
 
-                        action
-                            .map(FilterResult::Intercept)
-                            .unwrap_or(FilterResult::Forward)
+                        match action {
+                            Some(action) => FilterResult::Intercept(action),
+                            None => {
+                                forwarded = true;
+                                FilterResult::Forward
+                            }
+                        }
                     } else {
                         state_.grab_release(keysym, time.millis());
                         let suppressed = suppressed_keys.contains(&keysym);
@@ -239,12 +244,17 @@ impl<BackendData: Backend + 'static> State<BackendData> {
                             suppressed_keys.retain(|k| *k != keysym);
                             FilterResult::Intercept(KeyAction::None)
                         } else {
+                            forwarded = true;
                             FilterResult::Forward
                         }
                     }
                 },
             )
             .unwrap_or(KeyAction::None);
+
+        if forwarded && let Some(surface) = keyboard.current_focus() {
+            self.record_input_serial(&surface, serial);
+        }
 
         self.suppressed_keys = suppressed_keys;
         action
@@ -316,7 +326,18 @@ impl<BackendData: Backend + 'static> State<BackendData> {
                 return;
             }
             self.assign_pointer_click_focus(touch_location, serial);
-            self.touch_went_down(under.as_ref(), serial);
+            if let Some((surface, _)) = &under {
+                self.record_input_serial(surface, serial);
+            }
+        } else if let Some((surface, _)) = handle
+            .with_grab(|_, grab| {
+                (!grab.is::<EdgePendingGrab<BackendData>>())
+                    .then(|| grab.start_data().focus.clone())
+                    .flatten()
+            })
+            .flatten()
+        {
+            self.record_input_serial(&surface, serial);
         }
 
         handle.down(self, under, &down_event);
@@ -339,7 +360,9 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         };
         handle.unset_grab(self);
         self.assign_pointer_click_focus(down_event.location, down_event.serial);
-        self.touch_went_down(focus.as_ref(), down_event.serial);
+        if let Some((surface, _)) = &focus {
+            self.record_input_serial(surface, down_event.serial);
+        }
         handle.down(self, focus, &down_event);
         handle.frame(self);
     }
@@ -348,6 +371,13 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         let Some(handle) = self.seat.get_touch() else {
             return;
         };
+        let grab_focus = handle
+            .with_grab(|_, grab| {
+                (!grab.is::<EdgePendingGrab<BackendData>>())
+                    .then(|| grab.start_data().focus.clone())
+                    .flatten()
+            })
+            .flatten();
         let serial = SERIAL_COUNTER.next_serial();
         handle.up(
             self,
@@ -356,7 +386,10 @@ impl<BackendData: Backend + 'static> State<BackendData> {
                 serial,
                 time: evt.time(),
             },
-        )
+        );
+        if let Some((surface, _)) = grab_focus {
+            self.record_input_serial(&surface, serial);
+        }
     }
 
     fn on_touch_motion<B: InputBackend>(&mut self, evt: B::TouchMotionEvent) {
@@ -411,14 +444,24 @@ impl<BackendData: Backend + 'static> State<BackendData> {
 
     fn on_device_removed<B: InputBackend>(&mut self, _device: B::Device) {}
 
-    /// A first touch went down on `focus`: remembered for the activation
-    /// tokens its serial may be asked for with.
-    fn touch_went_down(
+    /// Remember an input serial just delivered to `surface`, for
+    /// `xdg-activation-v1` token validation.
+    pub(crate) fn record_input_serial(
         &mut self,
-        focus: Option<&(WlSurface, Point<f64, Logical>)>,
+        surface: &WlSurface,
         serial: smithay::utils::Serial,
     ) {
-        self.last_touch_down = focus.map(|(surface, _)| (surface.clone(), serial));
+        let Some(client) = surface.client() else {
+            return;
+        };
+        if self.input_serials.len() >= crate::state::INPUT_SERIAL_HISTORY {
+            self.input_serials.pop_front();
+        }
+        self.input_serials.push_back(crate::state::InputSerial {
+            client_id: client.id(),
+            surface: surface.clone(),
+            serial,
+        });
     }
 
     /// The layer surface `layer` on `output` was just hidden: what it had
@@ -616,6 +659,9 @@ impl<BackendData: Backend + 'static> State<BackendData> {
                         time: event.time(),
                     },
                 );
+                if let Some(surface) = pointer.current_focus() {
+                    self.record_input_serial(&surface, serial);
+                }
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {
@@ -768,7 +814,9 @@ impl<BackendData: Backend + 'static> EdgePendingGrab<BackendData> {
             data.assign_pointer_click_focus(self.down_event.location, serial);
             self.start_data.focus.clone()
         };
-        data.touch_went_down(focus.as_ref(), serial);
+        if let Some((surface, _)) = &focus {
+            data.record_input_serial(surface, serial);
+        }
         handle.down(data, focus.clone(), &self.down_event);
         if touch_points > 0 {
             let grab = TouchDownGrab {
@@ -797,6 +845,9 @@ impl<BackendData: Backend + 'static> TouchGrab<State<BackendData>>
         event: &DownEvent,
     ) {
         let focus = self.commit(data, handle, false, 2);
+        if let Some((surface, _)) = &focus {
+            data.record_input_serial(surface, event.serial);
+        }
         handle.down(data, focus, event);
     }
 
@@ -807,9 +858,12 @@ impl<BackendData: Backend + 'static> TouchGrab<State<BackendData>>
         event: &UpEvent,
     ) {
         if event.slot == self.down_event.slot {
-            self.commit(data, handle, false, 0);
+            let focus = self.commit(data, handle, false, 0);
             handle.frame(data);
             handle.up(data, event);
+            if let Some((surface, _)) = &focus {
+                data.record_input_serial(surface, event.serial);
+            }
         }
     }
 

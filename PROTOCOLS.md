@@ -44,7 +44,7 @@ Restricted: hidden from sandboxed clients (connected through `security-context-v
 | `ext-image-capture-source-v1` | ✅ | 1 / 1 | ✅ | ✅ | |
 | `ext-image-copy-capture-v1` | 🟡 | 1 / 1 | ✅ | ✅ | recorders can't capture the cursor separately |
 | `ext-session-lock-v1` | ✅ | 1 / 1 | ✅ | ✅ | |
-| `xdg-activation-v1` | 🟡 | 1 / 1 | ✅ | | a token's serial must follow input the client had focus for; tokens without one are taken as is; `app_id` unused |
+| `xdg-activation-v1` | ✅ | 1 / 1 | ✅ | | |
 | `xdg-dialog-v1` | ✅ | 1 / 1 | ✅ | | |
 | `xdg-toplevel-icon-v1` | ✅ | 1 / 1 | ✅ | | |
 

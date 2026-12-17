@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -118,6 +118,19 @@ pub struct WindowState {
     /// The client made its initial commit, since the role was created or
     /// the surface last unmapped (when xdg-shell has it commit again).
     pub initial_commit: bool,
+}
+
+/// How many recent client-delivered input serials to retain for
+/// `xdg-activation-v1` validation.
+pub(crate) const INPUT_SERIAL_HISTORY: usize = 32;
+
+/// One input serial delivered to a client surface (key, pointer button, or
+/// touch down/up).
+#[derive(Debug, Clone)]
+pub struct InputSerial<C = ClientId, S = WlSurface> {
+    pub client_id: C,
+    pub surface: S,
+    pub serial: Serial,
 }
 
 /// An `xdg_activation_v1` token a toplevel asked to be activated with.
@@ -263,9 +276,9 @@ pub struct State<BackendData: Backend + 'static> {
     /// The shell surfaces that asked to show home, and their surfaces: told
     /// when their output starts or stops showing it.
     pub home_watchers: Vec<(MxShellSurfaceV1, WlSurface)>,
-    /// The surface the last first touch went down on, and its serial: what
-    /// the keyboard's and pointer's focus and last enter are to them.
-    pub last_touch_down: Option<(WlSurface, Serial)>,
+    /// Recent input serials actually delivered to client surfaces, newest at
+    /// the back, used to validate `xdg-activation-v1` token serials.
+    pub input_serials: VecDeque<InputSerial>,
     /// The toplevel surface last focused; the fallback keyboard focus when no
     /// layer-shell surface holds it.
     pub active_window: Option<WlSurface>,
@@ -407,7 +420,7 @@ impl<BackendData: Backend + 'static> State<BackendData> {
             layer_shell_on_demand_focus: None,
             showing_home: HashSet::new(),
             home_watchers: Vec::new(),
-            last_touch_down: None,
+            input_serials: VecDeque::with_capacity(INPUT_SERIAL_HISTORY),
             active_window: None,
         };
         // From files, the settings open now.
